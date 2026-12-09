@@ -6,6 +6,7 @@ import SwiftUI
 
 final class AidexSettingsViewModel: ObservableObject {
     @Published var isConnected = false
+    @Published var canManagePairing = false
     @Published var bluetoothStateDescription = ""
     @Published var serial = ""
     @Published var statusMessage = ""
@@ -53,6 +54,7 @@ final class AidexSettingsViewModel: ObservableObject {
     func refresh() {
         let manager = cgmManager
         isConnected = manager.isConnected
+        canManagePairing = isConnected && manager.isVendorPaired
         switch manager.bluetoothState {
         case .poweredOff:
             bluetoothStateDescription = NSLocalizedString("Bluetooth is off", comment: "AiDEX settings: bluetooth off")
@@ -102,6 +104,8 @@ final class AidexSettingsViewModel: ObservableObject {
                 )
                 : result.message
             calibrationSucceeded = result.success
+        } else {
+            calibrationResultText = nil
         }
     }
 
@@ -111,8 +115,8 @@ final class AidexSettingsViewModel: ObservableObject {
         guard let value = Double(normalized.trimmingCharacters(in: .whitespaces)), value > 0 else { return nil }
         let mgdl = HKQuantity(unit: displayGlucosePreference.unit, doubleValue: value)
             .doubleValue(for: milligramsPerDeciliterUnit)
-        let rounded = Int(mgdl.rounded())
-        return (20 ... 500).contains(rounded) ? rounded : nil
+        let rounded = mgdl.rounded()
+        return (20 ... 500).contains(rounded) ? Int(rounded) : nil
     }
 
     func sendCalibration() {
@@ -124,7 +128,7 @@ final class AidexSettingsViewModel: ObservableObject {
 
     /// Activation applies to a sensor that has no confirmed session yet.
     var canActivate: Bool {
-        isConnected && !sensorExpired && sessionStart == nil
+        canManagePairing && !sensorExpired && sessionStart == nil
     }
 
     func startSensor() {
@@ -142,6 +146,8 @@ struct AidexSettingsView: View {
     var didFinish: () -> Void
     var deleteCGM: () -> Void
 
+    @State private var showResetConfirmation = false
+    @State private var showUnpairConfirmation = false
     @State private var showDeleteConfirmation = false
     @State private var showActivateConfirmation = false
 
@@ -298,6 +304,22 @@ struct AidexSettingsView: View {
             }
 
             Section {
+                Button("Reset Sensor", role: .destructive) { showResetConfirmation = true }
+                    .disabled(!viewModel.canManagePairing)
+                    .confirmationDialog("Factory-reset this sensor?", isPresented: $showResetConfirmation, titleVisibility: .visible) {
+                        Button("Reset Sensor", role: .destructive) { viewModel.cgmManager.resetSensor() }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This clears the sensor’s stored data and restarts setup. A new session requires warm-up.")
+                    }
+                Button("Unpair Sensor", role: .destructive) { showUnpairConfirmation = true }
+                    .disabled(!viewModel.canManagePairing)
+                    .confirmationDialog("Unpair this sensor?", isPresented: $showUnpairConfirmation, titleVisibility: .visible) {
+                        Button("Unpair Sensor", role: .destructive) { viewModel.cgmManager.unpairSensor() }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This removes the sensor pairing and stops readings. To remove the iPhone pairing as well, forget the sensor in Bluetooth settings.")
+                    }
                 Button(LocalizedString("Delete CGM", comment: "AiDEX settings: delete"), role: .destructive) {
                     showDeleteConfirmation = true
                 }

@@ -185,6 +185,7 @@ public final class AidexCGMManager: CGMManager {
 
     /// True while CoreBluetooth holds the link to the sensor.
     public private(set) var isConnected = false
+    public private(set) var isVendorPaired = false
 
     /// Current CoreBluetooth power state, for the setup UI.
     public private(set) var bluetoothState: CBManagerState = .unknown
@@ -250,11 +251,10 @@ public final class AidexCGMManager: CGMManager {
         stateQueue.sync {
             stopScanLocked()
             let uuid = discovered.peripheral.identifier
-            if sensorSerial != discovered.name {
-                sensorSerial = discovered.name
-                sessionStartDate = nil
-                wearDays = 0
+            if sensorSerial != discovered.name || (peripheralUUID != nil && peripheralUUID != uuid) {
+                clearSelectedSensorState()
             }
+            sensorSerial = discovered.name
             peripheralUUID = uuid
             startSensorConnectionLocked()
         }
@@ -269,14 +269,24 @@ public final class AidexCGMManager: CGMManager {
 
     /// "Start sensor" — activates a new sensor session through the protocol (SET_NEW_SENSOR 0x20).
     public func startSensor() {
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         stateQueue.sync {
-            lastActivationMs = nowMs
-            sensor?.postResetRequestedAtMs = nowMs
-            sensor?.needsPostResetActivation = true
+            guard isConnected, isVendorPaired, sessionStartDate == nil, !sensorExpired else { return }
             sensor?.startNewSensor()
         }
-        notifyStateSaved()
+    }
+
+    public func resetSensor() {
+        stateQueue.sync {
+            guard isConnected, isVendorPaired else { return }
+            sensor?.resetSensor()
+        }
+    }
+
+    public func unpairSensor() {
+        stateQueue.sync {
+            guard isConnected, isVendorPaired else { return }
+            sensor?.unpairSensor()
+        }
     }
 
     /// Sends a calibration value (mg/dL) to the sensor (SET_CALIBRATION 0x25).
@@ -367,21 +377,7 @@ public final class AidexCGMManager: CGMManager {
             stopScanLocked()
             sensorSerial = nil
             peripheralUUID = nil
-            sessionStartDate = nil
-            wearDays = 0
-            lastActivationMs = 0
-            sensorExpired = false
-            latestReadingValue = nil
-            latestTrend = nil
-            recentReadings = []
-            pendingCalibrationMgDl = nil
-            lastCalibrationResult = nil
-            batteryMillivolts = 0
-            firmwareVersion = ""
-            hardwareVersion = ""
-            modelName = ""
-            statusMessage = ""
-            isConnected = false
+            clearSelectedSensorState()
             return s
         }
         s?.delegate = nil
@@ -395,6 +391,25 @@ public final class AidexCGMManager: CGMManager {
 
     // MARK: - private
 
+    private func clearSelectedSensorState() {
+        sessionStartDate = nil
+        wearDays = 0
+        lastActivationMs = 0
+        sensorExpired = false
+        latestReadingValue = nil
+        latestTrend = nil
+        recentReadings = []
+        pendingCalibrationMgDl = nil
+        lastCalibrationResult = nil
+        batteryMillivolts = 0
+        firmwareVersion = ""
+        hardwareVersion = ""
+        modelName = ""
+        statusMessage = ""
+        isConnected = false
+        isVendorPaired = false
+    }
+
     /// Must be called on stateQueue.
     private func stopScanLocked() {
         scanner?.cancel()
@@ -405,6 +420,8 @@ public final class AidexCGMManager: CGMManager {
     /// Must be called on stateQueue.
     private func startSensorConnectionLocked() {
         guard let serial = sensorSerial else { return }
+        isConnected = false
+        isVendorPaired = false
         sensor?.delegate = nil
         sensor?.disconnect()
 
@@ -514,9 +531,9 @@ extension AidexCGMManager: AidexDriverDelegate {
                 peripheralUUID = identifier
             }
             // Refresh cached telemetry from the live driver.
-            firmwareVersion = sensor.firmwareVersion
-            hardwareVersion = sensor.hardwareVersion
-            modelName = sensor.modelName
+            if !sensor.firmwareVersion.isEmpty { firmwareVersion = sensor.firmwareVersion }
+            if !sensor.hardwareVersion.isEmpty { hardwareVersion = sensor.hardwareVersion }
+            if !sensor.modelName.isEmpty { modelName = sensor.modelName }
             if sensor.wearDays > 0 { wearDays = sensor.wearDays }
             if sensor.sensorStartTimeMs > 0 {
                 sessionStartDate = Date(timeIntervalSince1970: TimeInterval(sensor.sensorStartTimeMs) / 1000)
@@ -527,8 +544,23 @@ extension AidexCGMManager: AidexDriverDelegate {
         notifyStatusObservers()
     }
 
+    public func aidex(_ driver: AidexSensor, bluetoothStateDidChange state: CBManagerState) {
+        stateQueue.sync {
+            guard sensor === driver else { return }
+            bluetoothState = state
+            if state != .poweredOn {
+                isConnected = false
+                isVendorPaired = false
+            }
+        }
+        notifyStatusObservers()
+    }
+
     public func aidexDidDisconnect(_: AidexSensor, reason _: String) {
-        stateQueue.sync { isConnected = false }
+        stateQueue.sync {
+            isConnected = false
+            isVendorPaired = false
+        }
         notifyStatusObservers()
     }
 
@@ -558,7 +590,9 @@ extension AidexCGMManager: AidexDriverDelegate {
         }
 
         // Guard against timestamps more than 10 minutes in the future.
-        guard AidexReadingPolicy.accepts(timestamp: glucose.timestamp, now: Date()) else { return }
+        guard AidexReadingPolicy.accepts(timestamp: glucose.timestamp, now: Date()),
+              AidexReadingPolicy.finishedWarmup(offsetMinutes: glucose.timeOffsetMinutes, sessionAge: sensorAge)
+        else { return }
         // Glucose outside the protocol's valid range (sentinel etc.) is dropped by the driver
         // already, but keep the hard limits as a second line of defense.
         guard (AidexFrame.minValidGlucose ... AidexFrame.maxValidGlucose).contains(Int(glucose.glucoseMgDl)) else { return }
@@ -607,10 +641,10 @@ extension AidexCGMManager: AidexDriverDelegate {
         notifyStatusObservers()
     }
 
-    public func aidex(_ sensor: AidexSensor, keyExchangeComplete _: Bool) {
-        if sensorSerial == nil || sensorSerial != sensor.serial {
-            stateQueue.sync { sensorSerial = sensor.serial }
-            notifyStateSaved()
+    public func aidex(_ driver: AidexSensor, keyExchangeComplete: Bool) {
+        stateQueue.sync {
+            guard driver === sensor else { return }
+            isVendorPaired = keyExchangeComplete
         }
         notifyStatusObservers()
     }
@@ -630,6 +664,7 @@ extension AidexCGMManager: AidexDriverDelegate {
 
     public func aidex(_: AidexSensor, didReceiveCalibratedHistory entries: [CalibratedHistoryEntry]) {
         guard !entries.isEmpty else { return }
+        let age = sensorAge
         let samples: [NewGlucoseSample] = stateQueue.sync {
             guard let start = sessionStartDate else { return [] }
             let startMs = Int64(start.timeIntervalSince1970 * 1000)
@@ -637,7 +672,8 @@ extension AidexCGMManager: AidexDriverDelegate {
             var result: [NewGlucoseSample] = []
             // oldest first so the trend history grows in order
             for entry in entries.sorted(by: { $0.timeOffsetMinutes < $1.timeOffsetMinutes }) {
-                guard !entry.isSentinel,
+                guard AidexReadingPolicy.finishedWarmup(offsetMinutes: entry.timeOffsetMinutes, sessionAge: age),
+                      !entry.isSentinel,
                       (AidexFrame.minValidGlucose ... AidexFrame.maxValidGlucose).contains(entry.glucoseMgDl),
                       let timestamp = AidexReadingPolicy.timestamp(
                           startTimeMs: startMs,
@@ -674,9 +710,9 @@ extension AidexCGMManager: AidexDriverDelegate {
     public func aidex(_: AidexSensor, didReceiveStartupInfo info: StartupDeviceInfo) {
         stateQueue.sync {
             if info.wearDays > 0 { wearDays = info.wearDays }
-            firmwareVersion = info.firmwareVersion
-            hardwareVersion = info.hardwareVersion
-            modelName = info.modelName
+            if !info.firmwareVersion.isEmpty { firmwareVersion = info.firmwareVersion }
+            if !info.hardwareVersion.isEmpty { hardwareVersion = info.hardwareVersion }
+            if !info.modelName.isEmpty { modelName = info.modelName }
         }
         notifyStateSaved()
         notifyStatusObservers()
@@ -685,6 +721,24 @@ extension AidexCGMManager: AidexDriverDelegate {
     public func aidex(_: AidexSensor, batteryMillivolts: Int) {
         stateQueue.sync { self.batteryMillivolts = batteryMillivolts }
         DispatchQueue.main.async { self.onStateDidChange?() }
+    }
+
+    public func aidexDidRequestReset(_ driver: AidexSensor, at date: Date) {
+        stateQueue.sync {
+            guard driver === sensor else { return }
+            isVendorPaired = false
+            lastActivationMs = Int64(date.timeIntervalSince1970 * 1000)
+            sessionStartDate = nil
+            wearDays = 0
+            latestReadingValue = nil
+            latestTrend = nil
+            recentReadings.removeAll()
+            pendingCalibrationMgDl = nil
+            lastCalibrationResult = nil
+            sensorExpired = false
+        }
+        notifyStateSaved()
+        notifyStatusObservers()
     }
 
     public func aidex(_: AidexSensor, didActivateSensorAtMs activationMs: Int64) {

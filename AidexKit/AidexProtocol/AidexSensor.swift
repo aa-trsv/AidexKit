@@ -52,6 +52,8 @@ public struct AidexSensorConfig {
 }
 
 public protocol AidexDriverDelegate: AnyObject {
+    func aidex(_ sensor: AidexSensor, bluetoothStateDidChange state: CBManagerState)
+    func aidexDidRequestReset(_ sensor: AidexSensor, at date: Date)
     func aidexDidConnect(_ sensor: AidexSensor)
     func aidexDidDisconnect(_ sensor: AidexSensor, reason: String)
     func aidexNeedsPairing(_ sensor: AidexSensor)
@@ -72,6 +74,8 @@ public protocol AidexDriverDelegate: AnyObject {
 }
 
 public extension AidexDriverDelegate {
+    func aidex(_: AidexSensor, bluetoothStateDidChange _: CBManagerState) {}
+    func aidexDidRequestReset(_: AidexSensor, at _: Date) {}
     func aidexDidConnect(_: AidexSensor) {}
     func aidexDidDisconnect(_: AidexSensor, reason _: String) {}
     func aidexNeedsPairing(_: AidexSensor) {}
@@ -123,8 +127,8 @@ public final class AidexSensor: NSObject, ObservableObject {
 
     /// Sensor warmup status derived from sensorStartTimeMs (set via 0x21 / 0x2AAA).
     /// - .unknown: sensor not activated yet (all-zeros start time) or not yet read
-    /// - .warmingUp: elapsed < 7 min since activation — sensor is conditioning
-    /// - .ready: elapsed >= 7 min — sensor should be streaming glucose
+    /// - .warmingUp: elapsed < 60 min since activation — sensor is conditioning
+    /// - .ready: elapsed >= 60 min — sensor should be streaming glucose
     public enum WarmupState: Equatable, CustomStringConvertible {
         case unknown
         case warmingUp(elapsedSeconds: Int, remainingSeconds: Int)
@@ -430,7 +434,12 @@ public final class AidexSensor: NSObject, ObservableObject {
     }
 
     public func startNewSensor() {
-        bleQueue.async { [weak self] in self?.activateSensorNow() }
+        bleQueue.async { [weak self] in
+            guard let self, !self.pendingResetReconnect, !self.pendingUnpairDisconnect,
+                  !self.autoActivationAttempted, self.sensorStartTimeMs == 0, self.isVendorPaired,
+                  self.peripheral?.state == .connected, self.f002 != nil else { return }
+            self.activateSensorNow()
+        }
     }
 
     public func unpairSensor() {

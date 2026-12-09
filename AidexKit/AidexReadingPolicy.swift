@@ -12,6 +12,12 @@ enum AidexReadingPolicy {
         return time.isFinite && time > 0 && timestamp <= now.addingTimeInterval(10 * 60)
     }
 
+    /// Use the measurement offset for backfill and the actual session age for live packets.
+    static func finishedWarmup(offsetMinutes: Int?, sessionAge: TimeInterval?) -> Bool {
+        guard let offsetMinutes, let sessionAge else { return false }
+        return Double(offsetMinutes) >= ConstantsAidex.warmupMinutes && sessionAge >= ConstantsAidex.warmupMinutes * 60
+    }
+
     static func heartbeatIdentifier(_ value: String?) -> String? {
         value.flatMap(UUID.init(uuidString:))?.uuidString
     }

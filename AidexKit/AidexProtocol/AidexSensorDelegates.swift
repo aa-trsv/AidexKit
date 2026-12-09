@@ -24,6 +24,11 @@ extension AidexSensor: CBCentralManagerDelegate {
     }
 
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        let state = central.state
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.delegate?.aidex(self, bluetoothStateDidChange: state)
+        }
         print(
             "[AidexSensor] centralManagerDidUpdateState: \(central.state.rawValue), shouldReconnect=\(shouldReconnect), phase=\(connectionPhase), hasPeripheral=\(peripheral != nil)"
         )
@@ -519,10 +524,11 @@ extension AidexSensor {
     /// 7. Пользователь accept    →  новый SMP обмен
     /// 8. key exchange            →  session key установлен
     /// 9. 0x2AAA = all-zeros     →  авто SET_NEW_SENSOR (0x20)
-    /// 10. 7 мин warmup          →  первые показания
+    /// 10. 60 мин warmup          →  первые показания
     /// ```
     func triggerReset() {
-        guard let cmd = commandBuilder.clearStorage(), let f002 else { return }
+        guard !pendingResetReconnect, !pendingUnpairDisconnect, let peripheral, peripheral.state == .connected,
+              let cmd = commandBuilder.clearStorage(), let f002 else { return }
 
         let now = Int64(Date().timeIntervalSince1970 * 1000)
 
@@ -562,7 +568,12 @@ extension AidexSensor {
         // write-with-response (returns "Writing is not permitted" / CBATTError 3).
         // All F002 command writes use .withoutResponse, and CLEAR_STORAGE must
         // follow the same contract.
-        peripheral?.writeValue(cmd, for: f002, type: .withoutResponse)
+        peripheral.writeValue(cmd, for: f002, type: .withoutResponse)
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.delegate?.aidexDidRequestReset(self, at: Date(timeIntervalSince1970: Double(now) / 1000))
+        }
 
         // 12 секунд тишины → disconnect.
         bleQueue.asyncAfter(deadline: .now() + .milliseconds(Int(AidexTimeout.clearStorageQuietWindow))) { [weak self] in
@@ -576,13 +587,14 @@ extension AidexSensor {
     }
 
     func triggerUnpair() {
-        guard let cmd = commandBuilder.deleteBond(), let f002 else { return }
+        guard !pendingResetReconnect, !pendingUnpairDisconnect, let peripheral, peripheral.state == .connected,
+              let cmd = commandBuilder.deleteBond(), let f002 else { return }
         pendingUnpairDisconnect = true
         shouldReconnect = false
         // F002 does NOT support write-with-response — the sensor does not ACK
         // command writes to F002 and returns "Writing is not permitted" for
         // .withResponse. Use .withoutResponse like every other F002 command.
-        peripheral?.writeValue(cmd, for: f002, type: .withoutResponse)
+        peripheral.writeValue(cmd, for: f002, type: .withoutResponse)
         statusMessage = "Unpairing..."
     }
 
@@ -616,7 +628,7 @@ extension AidexSensor {
         // SET_NEW_SENSOR must be written withoutResponse — same as other F002 commands.
         // The sensor does not ACK command writes to F002.
         peripheral?.writeValue(cmd, for: f002, type: .withoutResponse)
-        statusMessage = "Warming up (7 min)..."
+        statusMessage = "Warming up (\(Int(ConstantsAidex.warmupMinutes)) min)..."
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.delegate?.aidex(self, didActivateSensorAtMs: postResetRequestedAtMs)

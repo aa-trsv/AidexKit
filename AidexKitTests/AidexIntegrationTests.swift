@@ -11,6 +11,14 @@ final class AidexIntegrationTests: XCTestCase {
         XCTAssertEqual(historical.timeIntervalSince1970, 1_789_996_400)
     }
 
+    func testWarmupUsesBothSessionAgeAndMeasurementOffset() {
+        XCTAssertFalse(AidexReadingPolicy.finishedWarmup(offsetMinutes: nil, sessionAge: 3600))
+        XCTAssertFalse(AidexReadingPolicy.finishedWarmup(offsetMinutes: 60, sessionAge: nil))
+        XCTAssertFalse(AidexReadingPolicy.finishedWarmup(offsetMinutes: 61, sessionAge: 3599))
+        XCTAssertFalse(AidexReadingPolicy.finishedWarmup(offsetMinutes: 59, sessionAge: 7200))
+        XCTAssertTrue(AidexReadingPolicy.finishedWarmup(offsetMinutes: 60, sessionAge: 3600))
+    }
+
     func testUnknownSessionStartCannotGenerateFreshGlucoseTimestamp() {
         let now = Date(timeIntervalSince1970: 1_790_000_000)
         XCTAssertNil(AidexReadingPolicy.timestamp(startTimeMs: 0, offsetMinutes: 2, now: now))
