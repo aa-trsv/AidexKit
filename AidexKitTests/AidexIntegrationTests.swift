@@ -40,7 +40,7 @@ final class AidexIntegrationTests: XCTestCase {
     func testF003LengthsCRCScalingAndSentinel() throws {
         var payload = Data(repeating: 0, count: 15)
         payload[0] = 0xD2
-        payload[1] = 120
+        payload[4] = 2
         payload[6] = 200
         let valid = CRC16.append(payload)
         XCTAssertTrue(AidexParser.validateFrameCRC(valid))
@@ -56,6 +56,30 @@ final class AidexIntegrationTests: XCTestCase {
         payload[6] = 0xFF
         payload[7] = 0x03
         XCTAssertFalse(try XCTUnwrap(AidexParser.parseDataFrame(CRC16.append(payload))).isValid)
+    }
+
+    func testF003CapturedMinuteOffset() throws {
+        // Captured frame from JugglucoNG's AiDexParserDataFrameTests, including its original CRC.
+        let data = Data([0x01, 0x00, 0x02, 0x00, 0x2B, 0x00, 0x3F, 0x84, 0x4F, 0x03, 0x86, 0x0B, 0x43, 0x02, 0x00, 0x7D, 0xCE])
+        XCTAssertTrue(AidexParser.validateFrameCRC(data))
+        let frame = try XCTUnwrap(AidexParser.parseDataFrame(data))
+        XCTAssertEqual(frame.timeOffsetMinutes, 43)
+        XCTAssertEqual(frame.glucoseMgDl, 63)
+    }
+
+    func testF003OffsetDrivesTimestampAndWarmup() throws {
+        let startMs: Int64 = 1_790_000_000_000
+        for minutes in [59, 60, 75, 255, 256, 2285] {
+            var payload = Data([0x01, 0x91, 0x02, 0x37, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0])
+            payload[4] = UInt8(minutes & 0xFF)
+            payload[5] = UInt8(minutes >> 8)
+            let frame = try XCTUnwrap(AidexParser.parseDataFrame(CRC16.append(payload)))
+            XCTAssertEqual(frame.timeOffsetMinutes, minutes)
+            let age = TimeInterval(minutes * 60)
+            let now = Date(timeIntervalSince1970: Double(startMs) / 1000 + age)
+            XCTAssertEqual(AidexReadingPolicy.timestamp(startTimeMs: startMs, offsetMinutes: frame.timeOffsetMinutes, now: now), now)
+            XCTAssertEqual(AidexReadingPolicy.finishedWarmup(offsetMinutes: frame.timeOffsetMinutes, sessionAge: age), minutes >= 60)
+        }
     }
 
     func testRangeUsesScaledMgDlWhileSentinelUsesRawValue() throws {

@@ -24,8 +24,8 @@ enum AidexParser {
         guard data.count == AidexFrame.dataFrameLength else { return nil }
 
         let opcode = data[0]
-        let seconds = UInt32(littleEndianData: data.subdata(in: 1 ..< 5))
-        let timeOffsetMinutes = Int(seconds / 60)
+        // F003 stores minutes since activation as a little-endian UInt16 at bytes 4–5.
+        let timeOffsetMinutes = Int(data.toU16LE(at: 4))
         let glucosePacked = Int(data.subdata(in: 6 ..< 8).toU16LE())
         let rawGlucose = glucosePacked & AidexFrame.glucoseMask
         let i1Raw = Int(data.subdata(in: 8 ..< 10).toU16LE())
@@ -270,11 +270,5 @@ extension Data {
             value |= UInt32(self[offset + i]) << (i * 8)
         }
         return value
-    }
-}
-
-extension UInt32 {
-    init(littleEndianData data: Data) {
-        self = data.withUnsafeBytes { $0.load(as: UInt32.self) }
     }
 }
